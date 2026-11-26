@@ -1,0 +1,232 @@
+# Builds an UNSIGNED iOS IPA and uploads it to Google Drive.
+# Signing is deliberately skipped: the IPA is meant to be re-signed later
+# with a third-party "universal signing" service.
+#
+# Based on .github/workflows/ios-testflight.yml from nightscout/AndroidAPS 4.0.0.
+# Everything except signing/uploading is kept identical to the upstream workflow.
+#
+# Secrets required in this fork (same scheme as .github/workflows/aaps-ci.yml):
+#   GDRIVE_OAUTH2 - base64 of "CLIENT_ID|REFRESH_TOKEN", the same secret that
+#                   aaps-ci.yml already uses to upload APKs to Google Drive.
+# No rclone and no folder ID secret: the AAPS/<version> folders are found or
+# created through the Drive API, exactly as in aaps-ci.yml.
+
+name: iOS Unsigned IPA - Build and Upload to Google Drive
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'ios-testflight-*'
+
+# Read-only: this job publishes to Google Drive, and needs nothing back from GitHub.
+permissions:
+  contents: read
+
+concurrency:
+  # Two uploads racing would overwrite each other's IPA in the Drive folder.
+  group: ios-unsigned-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # No upstream-only guard: this workflow is meant to run in a fork.
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    strategy:
+      # Both clients, because a tester running two of them needs both built together.
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: AAPSClient
+          - scheme: AAPSClient2
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The About dialog's build stamp comes from `git describe`; a depth 1 clone has no tags to
+          # describe against.
+          fetch-depth: 0
+
+      - name: Load jdk version
+        run: |
+          JAVA_VERSION=$(jq -r '.default' .github/jdk-map.json)
+          echo "JAVA_VERSION=$JAVA_VERSION" >> $GITHUB_ENV
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Cache Kotlin/Native
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-${{ runner.os }}-
+
+      - name: Test the iOS shell
+        run: |
+          set -o pipefail
+          ./gradlew --console=plain --no-daemon \
+            :ios:shell:iosSimulatorArm64Test :implementation:iosSimulatorArm64Test | tee ios-test.log
+
+      - name: Assert the iOS tests really ran
+        run: |
+          if grep -qE '^> Task :ios:shell:iosSimulatorArm64Test (SKIPPED|NO-SOURCE)' ios-test.log; then
+            echo "::error::iOS shell tests were skipped - this job is not testing anything."
+            exit 1
+          fi
+          test -d ios/shell/build/test-results/iosSimulatorArm64Test || {
+            echo "::error::No iOS shell test results were produced."
+            exit 1
+          }
+
+      - name: Generate the version numbers
+        run: ./gradlew --console=plain --no-daemon :ios:shell:generateIosVersionXcconfig
+
+      # No DEVELOPMENT_TEAM, no App Store Connect API key, no provisioning profile:
+      # this build is intentionally unsigned for later re-signing.
+
+      - name: Archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/app/AAPSClient.xcodeproj \
+            -scheme ${{ matrix.scheme }} \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/${{ matrix.scheme }}.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive | tee archive.log
+
+      - name: Pack the unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/${{ matrix.scheme }}.xcarchive/Products/Applications/${{ matrix.scheme }}.app"
+          test -d "$APP" || { echo "::error::$APP not found"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/${{ matrix.scheme }}-unsigned.ipa" Payload)
+          ls -lh "$RUNNER_TEMP/${{ matrix.scheme }}-unsigned.ipa"
+
+      # Same OAuth2 scheme as aaps-ci.yml: one base64 secret holding
+      # CLIENT_ID|REFRESH_TOKEN, exchanged for a short-lived access token.
+      - name: Decode GDrive OAuth2 secret
+        env:
+          S_GDRIVE_OAUTH2: ${{ secrets.GDRIVE_OAUTH2 }}
+        run: |
+          test -n "$S_GDRIVE_OAUTH2" || { echo "::error::GDRIVE_OAUTH2 secret is missing"; exit 1; }
+          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
+          emit_masked() {
+            echo "::add-mask::$2"
+            printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"
+          }
+          DECODED=$(printf '%s' "$S_GDRIVE_OAUTH2" | base64 -d)
+          emit_masked GDRIVE_CLIENT_ID     "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
+          emit_masked GDRIVE_REFRESH_TOKEN "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
+          echo "GDRIVE_CLIENT_ID and GDRIVE_REFRESH_TOKEN extracted from GDRIVE_OAUTH2."
+
+      - name: Retrieving Google Drive access token
+        run: |
+          TOKEN_RESPONSE=$(curl -s -X POST https://oauth2.googleapis.com/token \
+            -d client_id="$GDRIVE_CLIENT_ID" \
+            -d refresh_token="$GDRIVE_REFRESH_TOKEN" \
+            -d grant_type=refresh_token)
+          ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -r .access_token)
+          echo "::add-mask::$ACCESS_TOKEN"
+          if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
+            echo "::error::Failed to get access token."
+            echo "$TOKEN_RESPONSE"
+            exit 1
+          fi
+          echo "ACCESS_TOKEN=$ACCESS_TOKEN" >> "$GITHUB_ENV"
+          echo "Access token obtained."
+
+      - name: Upload IPA to Google Drive
+        run: |
+          set -e
+          echo "Uploading ${{ matrix.scheme }} IPA to Google Drive..."
+
+          # Same folder layout as aaps-ci.yml: AAPS/<version>/. The version
+          # comes from Version.xcconfig, generated earlier in this job.
+          VERSION=$(grep -E '^[[:space:]]*AAPS_MARKETING_VERSION[[:space:]]*=' ios/app/Version.xcconfig | head -1 | cut -d'=' -f2 | xargs)
+          if [ -z "$VERSION" ]; then
+            echo "::error::AAPS_MARKETING_VERSION not found in Version.xcconfig"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          AAPS_FOLDER_ID=$(curl -s -X GET \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=name='AAPS'+and+mimeType='application/vnd.google-apps.folder'+and+trashed=false" \
+            | jq -r '.files[0].id')
+          if [ "$AAPS_FOLDER_ID" = "null" ] || [ -z "$AAPS_FOLDER_ID" ]; then
+            AAPS_FOLDER_ID=$(curl -s -X POST \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d '{"name": "AAPS", "mimeType": "application/vnd.google-apps.folder"}' \
+              "https://www.googleapis.com/drive/v3/files" | jq -r '.id')
+            echo "Created AAPS folder: $AAPS_FOLDER_ID"
+          else
+            echo "Found AAPS folder: $AAPS_FOLDER_ID"
+          fi
+
+          VERSION_FOLDER_ID=$(curl -s -X GET \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=name='${VERSION}'+and+mimeType='application/vnd.google-apps.folder'+and+'${AAPS_FOLDER_ID}'+in+parents+and+trashed=false" \
+            | jq -r '.files[0].id')
+          if [ "$VERSION_FOLDER_ID" = "null" ] || [ -z "$VERSION_FOLDER_ID" ]; then
+            VERSION_FOLDER_ID=$(curl -s -X POST \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"name\": \"${VERSION}\", \"mimeType\": \"application/vnd.google-apps.folder\", \"parents\": [\"$AAPS_FOLDER_ID\"]}" \
+              "https://www.googleapis.com/drive/v3/files" | jq -r '.id')
+            echo "Created version folder: $VERSION_FOLDER_ID"
+          else
+            echo "Found version folder: $VERSION_FOLDER_ID"
+          fi
+
+          FILE="$RUNNER_TEMP/${{ matrix.scheme }}-unsigned.ipa"
+          NAME="${{ matrix.scheme }}-${VERSION}-unsigned.ipa"
+          test -f "$FILE" || { echo "::error::File not found: $FILE"; exit 1; }
+
+          QUERY="name='${NAME}' and '${VERSION_FOLDER_ID}' in parents and trashed=false"
+          ENCODED_QUERY=$(printf '%s' "$QUERY" | jq -sRr @uri)
+          FILE_ID=$(curl -s \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=${ENCODED_QUERY}&fields=files(id)" \
+            | jq -r '.files[0].id')
+          if [[ -n "$FILE_ID" && "$FILE_ID" != "null" ]]; then
+            echo "Deleting existing file with ID: $FILE_ID"
+            curl -s -X DELETE \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              "https://www.googleapis.com/drive/v3/files/${FILE_ID}"
+          fi
+
+          RESPONSE=$(curl -s -w "%{http_code}" -o /tmp/gdrive_response.json \
+            -X POST \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -F "metadata={\"name\":\"$NAME\", \"parents\":[\"$VERSION_FOLDER_ID\"]};type=application/json;charset=UTF-8" \
+            -F "file=@$FILE;type=application/octet-stream" \
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+          HTTP_CODE="${RESPONSE: -3}"
+          if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
+            echo "::error::Upload failed with HTTP status: $HTTP_CODE"
+            cat /tmp/gdrive_response.json
+            exit 1
+          fi
+          echo "Uploaded: $NAME (version $VERSION)"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-logs-${{ matrix.scheme }}
+          path: |
+            ios-test.log
+            archive.log
+          retention-days: 7

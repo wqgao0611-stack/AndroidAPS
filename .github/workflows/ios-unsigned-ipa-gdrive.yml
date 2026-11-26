@@ -32,7 +32,7 @@ jobs:
   build:
     # No upstream-only guard: this workflow is meant to run in a fork.
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 300
 
     strategy:
       # Both clients, because a tester running two of them needs both built together.
